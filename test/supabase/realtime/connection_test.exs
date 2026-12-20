@@ -687,7 +687,8 @@ defmodule Supabase.Realtime.ConnectionTest do
     test "V2 sends user broadcasts as kind-3 binary frames", ctx do
       {conn, _stream_ref} = start_open_connection(ctx, [vsn: "2.0.0"], self())
       {:ok, channel} = Registry.create_channel(ctx.registry, "sala")
-      {:ok, _updated} = Store.update_join_ref(ctx.store, channel, "7")
+      {:ok, updated} = Store.update_join_ref(ctx.store, channel, "7")
+      {:ok, _joined} = Store.update_state(ctx.store, updated, :joined)
 
       payload = %{type: "broadcast", event: "posição", payload: %{x: 1, y: 2}}
 
@@ -719,6 +720,8 @@ defmodule Supabase.Realtime.ConnectionTest do
     test "V1 keeps sending object JSON text frames (no-regression gate)", ctx do
       {conn, _stream_ref} = start_open_connection(ctx, [], self())
       {:ok, channel} = Registry.create_channel(ctx.registry, "room")
+      {:ok, updated} = Store.update_join_ref(ctx.store, channel, "join-1")
+      {:ok, _joined} = Store.update_state(ctx.store, updated, :joined)
 
       :ok = Connection.send_message(conn, channel, Message.broadcast_message(channel, "ev", %{n: 1}))
 
@@ -818,6 +821,8 @@ defmodule Supabase.Realtime.ConnectionTest do
 
       # a 250-char name gives a 259-byte topic, over the 255-byte field guard
       {:ok, channel} = Registry.create_channel(ctx.registry, String.duplicate("a", 250))
+      {:ok, updated} = Store.update_join_ref(ctx.store, channel, "join-1")
+      {:ok, _joined} = Store.update_state(ctx.store, updated, :joined)
 
       payload = %{event: "broadcast", payload: %{event: "ev", payload: %{}}}
 
@@ -855,6 +860,8 @@ defmodule Supabase.Realtime.ConnectionTest do
       opts = [serializer: ConnectionFakeSerializer, serializer_opts: [custom: :opt]]
       {conn, stream_ref} = start_open_connection(ctx, opts, self())
       {:ok, channel} = Registry.create_channel(ctx.registry, "sala")
+      {:ok, updated} = Store.update_join_ref(ctx.store, channel, "join-1")
+      {:ok, _joined} = Store.update_state(ctx.store, updated, :joined)
 
       :ok = Connection.send_message(conn, channel, %{event: "e", payload: %{}})
 

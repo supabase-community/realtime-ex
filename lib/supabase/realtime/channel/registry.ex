@@ -285,7 +285,7 @@ defmodule Supabase.Realtime.Channel.Registry do
     else
       {:ok, updated} = Store.add_binding(state.store, found, type, filter)
 
-      if updated.state in [:closed, :errored] do
+      if updated.state in [:closed, :errored, :timed_out] do
         {:reply, :ok, state, {:continue, {:join, updated}}}
       else
         # broadcast bindings on a joining/joined channel
@@ -314,9 +314,39 @@ defmodule Supabase.Realtime.Channel.Registry do
     dispatch_message(event, msg, state)
   end
 
+  def handle_cast({:lifecycle_timeout, :join, channel_ref, join_ref}, state) do
+    state =
+      case Store.find_by_ref(state.store, channel_ref) do
+        {:ok, %Channel{state: :joining, join_ref: ^join_ref} = channel} ->
+          Logger.error("[#{channel.topic}] Join push timed out for #{channel.ref}")
+          {:ok, _} = Store.update_state(state.store, channel, :timed_out)
+          arm_rejoin(state, channel.ref)
+
+        _ ->
+          state
+      end
+
+    {:noreply, state}
+  end
+
+  def handle_cast({:lifecycle_timeout, :leave, channel_ref, leave_ref}, state) do
+    state =
+      case Store.find_by_ref(state.store, channel_ref) do
+        {:ok, %Channel{state: :leaving, leave_ref: ^leave_ref} = channel} ->
+          Logger.error("[#{channel.topic}] Leave push timed out for #{channel.ref}")
+          {:ok, _} = Store.update_state(state.store, channel, :timed_out)
+          arm_rejoin(state, channel.ref)
+
+        _ ->
+          state
+      end
+
+    {:noreply, state}
+  end
+
   @impl true
   def handle_continue({:join, channel}, state) do
-    if channel.state in [:closed, :errored] do
+    if channel.state in [:closed, :errored, :timed_out] do
       # the in-flight join replaces the pending retry; if it fails, the
       # failure path arms a fresh one
       state = cancel_rejoin(state, channel.ref)
@@ -346,9 +376,9 @@ defmodule Supabase.Realtime.Channel.Registry do
 
   # Per-channel rejoin timer fire. A stale token (no entry, or the entry
   # holds a newer arm's token) is a zombie from a cancelled arm: no-op. A
-  # valid fire retries the join on its own when the channel is :errored and
-  # the connection process is up; otherwise the entry is dropped (the :open
-  # sweep or user action owns recovery).
+  # valid fire retries the join on its own when the channel is :errored or
+  # :timed_out and the connection process is up; otherwise the entry is
+  # dropped (the :open sweep or user action owns recovery).
   @impl true
   def handle_info({:rejoin_timer, channel_ref, token}, state) do
     if Rejoin.valid_fire?(state.rejoin_timers, channel_ref, token) do
@@ -444,23 +474,23 @@ defmodule Supabase.Realtime.Channel.Registry do
     |> Enum.any?(&Channel.same_postgres_filter?(&1.filter, filter))
   end
 
-  # A valid fire with the channel :errored and the connection up: re-join
-  # (fresh join_ref and token), keeping the fired entry while the outcome is
-  # pending. Everything else drops the entry.
+  # A valid fire with the channel :errored or :timed_out and the connection
+  # up: re-join (fresh join_ref and token), keeping the fired entry while the
+  # outcome is pending. Everything else drops the entry.
   @spec fire_rejoin(String.t(), Rejoin.entry(), state()) :: state()
   defp fire_rejoin(channel_ref, entry, state) do
     case Store.find_by_ref(state.store, channel_ref) do
-      {:ok, %Channel{state: :errored} = channel} ->
-        rejoin_errored(channel_ref, entry, channel, state)
+      {:ok, %Channel{state: channel_state} = channel} when channel_state in [:errored, :timed_out] ->
+        rejoin_channel(channel_ref, entry, channel, state)
 
-      # channel gone, not :errored, or connection dead: the :open sweep or
+      # channel gone, not retryable, or connection dead: the :open sweep or
       # user action owns it
       _ ->
         drop_rejoin(state, channel_ref)
     end
   end
 
-  defp rejoin_errored(channel_ref, entry, channel, state) do
+  defp rejoin_channel(channel_ref, entry, channel, state) do
     if connection_alive?(state.connection) do
       {:ok, ch} = Store.update_state(state.store, channel, :joining)
       send_rejoin(channel_ref, entry, ch, state)
@@ -488,12 +518,12 @@ defmodule Supabase.Realtime.Channel.Registry do
     %{state | rejoin_timers: Map.delete(state.rejoin_timers, channel_ref)}
   end
 
-  # Rejoin sweep on :open: every channel that was joining, joined or errored
-  # gets a fresh join (fresh join_ref, fresh token); leaves that were in
-  # flight when the connection died are complete locally.
+  # Rejoin sweep on :open: every channel that was joining, joined, errored or
+  # timed out gets a fresh join (fresh join_ref, fresh token); leaves that
+  # were in flight when the connection died are complete locally.
   defp rejoin_channels(state) do
     if state.connection do
-      for channel <- Store.all(state.store), channel.state in [:joining, :joined, :errored] do
+      for channel <- Store.all(state.store), channel.state in [:joining, :joined, :errored, :timed_out] do
         {:ok, ch} = Store.update_state(state.store, channel, :joining)
         Connection.join_channel(state.connection, ch)
       end
@@ -571,7 +601,7 @@ defmodule Supabase.Realtime.Channel.Registry do
     end
   end
 
-  defp handle_join_reply(channel, "ok", payload, state) do
+  defp handle_join_reply(%Channel{state: :joining} = channel, "ok", payload, state) do
     Logger.debug("[#{channel.topic}] Successfully joined #{channel.ref}")
     # phoenix joinPush ok resets the rejoin timer
     state = cancel_rejoin(state, channel.ref)
@@ -579,39 +609,52 @@ defmodule Supabase.Realtime.Channel.Registry do
     maybe_update_binding_ids(joined, payload, state)
 
     if state.connection do
-      GenServer.cast(state.connection, {:channel_joined, channel.topic})
+      GenServer.cast(state.connection, {:channel_joined, channel.topic, joined.join_ref})
     end
 
     state
   end
 
-  defp handle_join_reply(channel, status, payload, state) when status in ~w(error timeout) do
+  defp handle_join_reply(%Channel{state: :joining} = channel, "timeout", payload, state) do
     reason = get_in(payload, ["response", "reason"])
-    Logger.error("[#{channel.topic}] Failed to join channel #{channel.ref}: #{status} #{reason}")
-    Store.update_state(state.store, channel, :errored)
+    Logger.error("[#{channel.topic}] Join timed out for channel #{channel.ref}: #{reason}")
+    {:ok, _} = Store.update_state(state.store, channel, :timed_out)
+    arm_rejoin(state, channel.ref)
+  end
+
+  defp handle_join_reply(%Channel{state: :joining} = channel, "error", payload, state) do
+    reason = get_in(payload, ["response", "reason"])
+    Logger.error("[#{channel.topic}] Failed to join channel #{channel.ref}: error #{reason}")
+    {:ok, _} = Store.update_state(state.store, channel, :errored)
     arm_rejoin(state, channel.ref)
   end
 
   defp handle_join_reply(channel, status, _payload, state) do
-    Logger.debug("[#{channel.topic}] Ignoring join reply with status #{inspect(status)}")
+    Logger.debug("[#{channel.topic}] Ignoring stale join reply with status #{inspect(status)}")
     state
   end
 
-  defp handle_leave_reply(channel, "ok", state) do
+  defp handle_leave_reply(%Channel{state: :leaving} = channel, "ok", state) do
     Logger.debug("[#{channel.topic}] Successfully left #{channel.ref}")
     state = cancel_rejoin(state, channel.ref)
     Store.remove(state.store, channel)
     state
   end
 
-  defp handle_leave_reply(channel, status, state) when status in ~w(error timeout) do
-    Logger.error("[#{channel.topic}] Failed to leave channel #{channel.ref}: #{status}")
-    Store.update_state(state.store, channel, :errored)
+  defp handle_leave_reply(%Channel{state: :leaving} = channel, "timeout", state) do
+    Logger.error("[#{channel.topic}] Leave timed out for channel #{channel.ref}")
+    {:ok, _} = Store.update_state(state.store, channel, :timed_out)
+    arm_rejoin(state, channel.ref)
+  end
+
+  defp handle_leave_reply(%Channel{state: :leaving} = channel, "error", state) do
+    Logger.error("[#{channel.topic}] Failed to leave channel #{channel.ref}: error")
+    {:ok, _} = Store.update_state(state.store, channel, :errored)
     arm_rejoin(state, channel.ref)
   end
 
   defp handle_leave_reply(channel, status, state) do
-    Logger.debug("[#{channel.topic}] Ignoring leave reply with status #{inspect(status)}")
+    Logger.debug("[#{channel.topic}] Ignoring stale leave reply with status #{inspect(status)}")
     state
   end
 

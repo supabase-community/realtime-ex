@@ -101,12 +101,78 @@ defmodule Supabase.Realtime.PushBufferTest do
         %{state | push_buffers: Map.put(state.push_buffers, topic, queue)}
       end)
 
-      # Trigger channel_joined
-      GenServer.cast(pid, {:channel_joined, topic})
+      {:ok, channel} = Store.update_join_ref(ctx.store, ctx.channel, "join-1")
+      {:ok, _joined} = Store.update_state(ctx.store, channel, :joined)
+
+      GenServer.cast(pid, {:channel_joined, topic, "join-1"})
       Process.sleep(100)
 
       state = :sys.get_state(pid)
       refute Map.has_key?(state.push_buffers, topic)
+    end
+
+    test "a stale join ref does not flush the push buffer", ctx do
+      stub(:gun, :open, fn _, _, _ -> {:ok, self()} end)
+      stub(:gun, :ws_upgrade, fn _, _, _ -> make_ref() end)
+      stub(:gun, :ws_send, fn _, _, _ -> :ok end)
+
+      opts = [
+        name: ctx.conn_name,
+        registry: ctx.registry,
+        store: ctx.store,
+        client: @mock_client
+      ]
+
+      {:ok, pid} = Connection.start_link(opts)
+      Process.sleep(50)
+
+      topic = ctx.channel.topic
+
+      :sys.replace_state(pid, fn state ->
+        queue = :queue.from_list([{ctx.channel, %{event: "broadcast", payload: %{data: "test"}}}])
+        %{state | status: :open, push_buffers: Map.put(state.push_buffers, topic, queue)}
+      end)
+
+      {:ok, channel} = Store.update_join_ref(ctx.store, ctx.channel, "join-current")
+      {:ok, _joined} = Store.update_state(ctx.store, channel, :joined)
+
+      GenServer.cast(pid, {:channel_joined, topic, "join-stale"})
+      Process.sleep(100)
+
+      state = :sys.get_state(pid)
+      assert :queue.len(Map.fetch!(state.push_buffers, topic)) == 1
+    end
+
+    test "a matching join ref does not flush before the channel is joined", ctx do
+      stub(:gun, :open, fn _, _, _ -> {:ok, self()} end)
+      stub(:gun, :ws_upgrade, fn _, _, _ -> make_ref() end)
+      stub(:gun, :ws_send, fn _, _, _ -> :ok end)
+
+      opts = [
+        name: ctx.conn_name,
+        registry: ctx.registry,
+        store: ctx.store,
+        client: @mock_client
+      ]
+
+      {:ok, pid} = Connection.start_link(opts)
+      Process.sleep(50)
+
+      topic = ctx.channel.topic
+
+      :sys.replace_state(pid, fn state ->
+        queue = :queue.from_list([{ctx.channel, %{event: "broadcast", payload: %{data: "test"}}}])
+        %{state | status: :open, push_buffers: Map.put(state.push_buffers, topic, queue)}
+      end)
+
+      {:ok, channel} = Store.update_join_ref(ctx.store, ctx.channel, "join-1")
+      {:ok, _joining} = Store.update_state(ctx.store, channel, :joining)
+
+      GenServer.cast(pid, {:channel_joined, topic, "join-1"})
+      Process.sleep(100)
+
+      state = :sys.get_state(pid)
+      assert :queue.len(Map.fetch!(state.push_buffers, topic)) == 1
     end
   end
 end

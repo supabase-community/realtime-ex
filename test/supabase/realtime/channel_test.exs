@@ -131,6 +131,9 @@ defmodule Supabase.Realtime.ChannelTest do
 
       updated = Channel.update_state(updated, :errored)
       assert updated.state == :errored
+
+      updated = Channel.update_state(updated, :timed_out)
+      assert updated.state == :timed_out
     end
   end
 

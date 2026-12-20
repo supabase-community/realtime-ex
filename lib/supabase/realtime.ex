@@ -193,8 +193,9 @@ defmodule Supabase.Realtime do
   * `:joined` - Channel is successfully subscribed
   * `:joining` - Channel is in the process of subscribing
   * `:leaving` - Channel is in the process of unsubscribing
+  * `:timed_out` - A join or leave push timed out
   """
-  @type channel_state :: :closed | :errored | :joined | :joining | :leaving
+  @type channel_state :: :closed | :errored | :joined | :joining | :leaving | :timed_out
 
   @typedoc """
   Subscription states for channels.

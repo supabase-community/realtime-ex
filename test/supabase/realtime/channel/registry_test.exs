@@ -179,6 +179,97 @@ defmodule Supabase.Realtime.Channel.RegistryTest do
     end
   end
 
+  describe "lifecycle timeout casts" do
+    test "a matching join timeout marks the channel timed_out and arms a rejoin", %{
+      registry: registry,
+      store: store
+    } do
+      {:ok, channel} = Registry.create_channel(registry, "my_topic")
+      {:ok, channel} = Store.update_join_ref(store, channel, "join-1")
+      {:ok, _joining} = Store.update_state(store, channel, :joining)
+
+      GenServer.cast(registry, {:lifecycle_timeout, :join, channel.ref, "join-1"})
+      Process.sleep(50)
+
+      {:ok, stored} = Store.find_by_ref(store, channel.ref)
+      assert stored.state == :timed_out
+      assert stored.join_ref == "join-1"
+      assert Map.has_key?(:sys.get_state(registry).rejoin_timers, channel.ref)
+    end
+
+    test "a stale join timeout is ignored", %{registry: registry, store: store} do
+      {:ok, channel} = Registry.create_channel(registry, "my_topic")
+      {:ok, channel} = Store.update_join_ref(store, channel, "join-current")
+      {:ok, _joining} = Store.update_state(store, channel, :joining)
+
+      GenServer.cast(registry, {:lifecycle_timeout, :join, channel.ref, "join-stale"})
+      Process.sleep(50)
+
+      {:ok, stored} = Store.find_by_ref(store, channel.ref)
+      assert stored.state == :joining
+      refute Map.has_key?(:sys.get_state(registry).rejoin_timers, channel.ref)
+    end
+
+    test "a matching join timeout is ignored unless the channel is joining", %{registry: registry, store: store} do
+      {:ok, channel} = Registry.create_channel(registry, "my_topic")
+      {:ok, channel} = Store.update_join_ref(store, channel, "join-1")
+      {:ok, _joined} = Store.update_state(store, channel, :joined)
+
+      GenServer.cast(registry, {:lifecycle_timeout, :join, channel.ref, "join-1"})
+      Process.sleep(50)
+
+      {:ok, stored} = Store.find_by_ref(store, channel.ref)
+      assert stored.state == :joined
+      refute Map.has_key?(:sys.get_state(registry).rejoin_timers, channel.ref)
+    end
+
+    test "a matching leave timeout marks the channel timed_out and arms a rejoin", %{
+      registry: registry,
+      store: store
+    } do
+      {:ok, channel} = Registry.create_channel(registry, "my_topic")
+      {:ok, channel} = Store.update_join_ref(store, channel, "join-1")
+      {:ok, channel} = Store.update_leave_ref(store, channel, "leave-1")
+      {:ok, _leaving} = Store.update_state(store, channel, :leaving)
+
+      GenServer.cast(registry, {:lifecycle_timeout, :leave, channel.ref, "leave-1"})
+      Process.sleep(50)
+
+      {:ok, stored} = Store.find_by_ref(store, channel.ref)
+      assert stored.state == :timed_out
+      assert stored.leave_ref == "leave-1"
+      assert Map.has_key?(:sys.get_state(registry).rejoin_timers, channel.ref)
+    end
+
+    test "a stale leave timeout is ignored", %{registry: registry, store: store} do
+      {:ok, channel} = Registry.create_channel(registry, "my_topic")
+      {:ok, channel} = Store.update_join_ref(store, channel, "join-current")
+      {:ok, channel} = Store.update_leave_ref(store, channel, "leave-current")
+      {:ok, _leaving} = Store.update_state(store, channel, :leaving)
+
+      GenServer.cast(registry, {:lifecycle_timeout, :leave, channel.ref, "leave-stale"})
+      Process.sleep(50)
+
+      {:ok, stored} = Store.find_by_ref(store, channel.ref)
+      assert stored.state == :leaving
+      refute Map.has_key?(:sys.get_state(registry).rejoin_timers, channel.ref)
+    end
+
+    test "a matching leave timeout is ignored unless the channel is leaving", %{registry: registry, store: store} do
+      {:ok, channel} = Registry.create_channel(registry, "my_topic")
+      {:ok, channel} = Store.update_join_ref(store, channel, "join-1")
+      {:ok, channel} = Store.update_leave_ref(store, channel, "leave-1")
+      {:ok, _joined} = Store.update_state(store, channel, :joined)
+
+      GenServer.cast(registry, {:lifecycle_timeout, :leave, channel.ref, "leave-1"})
+      Process.sleep(50)
+
+      {:ok, stored} = Store.find_by_ref(store, channel.ref)
+      assert stored.state == :joined
+      refute Map.has_key?(:sys.get_state(registry).rejoin_timers, channel.ref)
+    end
+  end
+
   describe "join processing" do
     test "channel can be joined and errored", %{registry: registry, store: store} do
       # Create and directly manipulate channels in the store for testing purposes

@@ -195,7 +195,8 @@ defmodule Supabase.Realtime.Channel do
   * `%Channel{}` - Updated channel struct
   """
   @spec update_state(t(), Realtime.channel_state()) :: t()
-  def update_state(%__MODULE__{} = channel, state) when state in [:closed, :errored, :joined, :joining, :leaving] do
+  def update_state(%__MODULE__{} = channel, state)
+      when state in [:closed, :errored, :joined, :joining, :leaving, :timed_out] do
     %{channel | state: state}
   end
 

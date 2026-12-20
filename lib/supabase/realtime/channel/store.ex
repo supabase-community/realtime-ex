@@ -304,6 +304,10 @@ defmodule Supabase.Realtime.Channel.Store do
 
   @impl true
   def handle_call({:remove, %Channel{} = channel}, _from, state) do
+    for {_ack_ref, %{timer: timer}} <- channel.pending_acks, timer != nil do
+      Process.cancel_timer(timer)
+    end
+
     :ets.delete(state.table, channel.ref)
 
     {:reply, :ok, state}

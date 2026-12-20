@@ -18,9 +18,9 @@ defmodule Supabase.Realtime.Connection do
   ## Buffers
 
   Messages sent while the connection is down are placed in a **send buffer**
-  (up to 100 entries). Once the WebSocket upgrades, the buffer is flushed in
-  order. Messages sent while a channel is still joining go into a per-topic
-  **push buffer** that flushes when the channel reaches the `:joined` state.
+  (up to 100 entries). Messages sent while a channel is not joined go into a
+  per-topic **push buffer**. Both buffers flush in order only after a fresh
+  successful join for the channel's current join reference.
 
   ## HTTP Fallback
 
@@ -84,6 +84,8 @@ defmodule Supabase.Realtime.Connection do
           send_buffer: :queue.queue(),
           send_buffer_size: non_neg_integer(),
           push_buffers: %{String.t() => :queue.queue()},
+          join_timers: %{String.t() => %{ref: Realtime.ref(), timer: reference()}},
+          leave_timers: %{String.t() => %{ref: Realtime.ref(), timer: reference()}},
           http_fallback: boolean(),
           access_token: String.t() | nil,
           access_token_fn: (-> {:ok, String.t()} | {:error, term()}) | {module(), atom(), list()} | nil,
@@ -249,6 +251,8 @@ defmodule Supabase.Realtime.Connection do
       send_buffer: :queue.new(),
       send_buffer_size: 0,
       push_buffers: %{},
+      join_timers: %{},
+      leave_timers: %{},
       http_fallback: opts[:http_fallback] || false,
       access_token: nil,
       access_token_fn: opts[:access_token_fn],
@@ -333,24 +337,26 @@ defmodule Supabase.Realtime.Connection do
     channel = ensure_latest_channel(channel, state)
     timer = Process.send_after(self(), {:ack_timeout, ack_ref}, channel.timeout)
     {:ok, updated} = Store.add_pending_ack(state.store, channel, ack_ref, caller, timer)
-    maybe_push_buffer_or_send(updated, payload, state)
+    state = maybe_push_buffer_or_send(updated, payload, state)
     {:reply, :ok, state}
   end
 
   def handle_call({:join_channel, channel}, _from, %{status: :open} = state) do
     case Store.find_by_ref(state.store, channel.ref) do
-      {:ok, _found} ->
+      {:ok, found} ->
         join_ref = generate_message_ref()
         token = resolve_access_token(state)
+        state = cancel_lifecycle_timer_for_channel(state, found.ref)
 
         message =
-          channel
+          found
           |> Message.subscription_message(token)
           |> Map.put(:ref, join_ref)
           |> Map.put(:join_ref, join_ref)
 
-        send_message(message, state)
-        {:ok, _updated} = Store.update_join_ref(state.store, channel, join_ref)
+        _ = send_message(message, state)
+        {:ok, updated} = Store.update_join_ref(state.store, found, join_ref)
+        state = arm_join_timer(state, updated.ref, join_ref, updated.timeout)
 
         {:reply, :ok, state}
 
@@ -365,17 +371,19 @@ defmodule Supabase.Realtime.Connection do
 
   def handle_call({:leave_channel, channel}, _from, %{status: :open} = state) do
     case Store.find_by_ref(state.store, channel.ref) do
-      {:ok, _found} ->
+      {:ok, found} ->
         leave_ref = generate_message_ref()
+        state = cancel_lifecycle_timer_for_channel(state, found.ref)
 
         message =
-          channel
+          found
           |> Message.unsubscribe_message()
           |> Map.put(:ref, leave_ref)
-          |> Map.put(:join_ref, channel.join_ref)
+          |> Map.put(:join_ref, found.join_ref)
 
-        send_message(message, state)
-        {:ok, _updated} = Store.update_leave_ref(state.store, channel, leave_ref)
+        _ = send_message(message, state)
+        {:ok, updated} = Store.update_leave_ref(state.store, found, leave_ref)
+        state = arm_leave_timer(state, updated.ref, leave_ref, updated.timeout)
 
         {:reply, :ok, state}
 
@@ -425,7 +433,7 @@ defmodule Supabase.Realtime.Connection do
       |> Map.put(:reconnect_attempts, 0)
       |> schedule_heartbeat_timer()
 
-    {:noreply, flush_send_buffer(state)}
+    {:noreply, state}
   end
 
   def handle_info({:gun_down, socket, _protocol, reason, _killed_streams}, %{socket: socket} = state) do
@@ -552,6 +560,7 @@ defmodule Supabase.Realtime.Connection do
 
   def handle_info({:ack_timeout, ack_ref}, state) do
     Logger.debug("[#{__MODULE__}]: Acknowledgment timeout for: #{ack_ref}")
+    state = drop_buffered_ack(state, ack_ref)
 
     case Store.handle_ack_timeout(state.store, ack_ref) do
       {:ok, caller} ->
@@ -565,13 +574,44 @@ defmodule Supabase.Realtime.Connection do
     {:noreply, state}
   end
 
+  def handle_info({:join_timeout, channel_ref, join_ref}, state) do
+    case Map.get(state.join_timers, channel_ref) do
+      %{ref: ^join_ref} ->
+        state = %{state | join_timers: Map.delete(state.join_timers, channel_ref)}
+        notify_lifecycle_timeout(state, :join, channel_ref, join_ref)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:leave_timeout, channel_ref, leave_ref}, state) do
+    case Map.get(state.leave_timers, channel_ref) do
+      %{ref: ^leave_ref} ->
+        state = %{state | leave_timers: Map.delete(state.leave_timers, channel_ref)}
+        notify_lifecycle_timeout(state, :leave, channel_ref, leave_ref)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   @impl true
-  def handle_cast({:channel_joined, topic}, state) do
-    {:noreply, flush_push_buffer(state, topic)}
+  def handle_cast({:channel_joined, topic, join_ref}, state) do
+    state =
+      state
+      |> flush_send_buffer(topic, join_ref)
+      |> flush_push_buffer(topic, join_ref)
+
+    {:noreply, state}
   end
 
   @impl true
   def terminate(_reason, state) do
+    state = cancel_all_lifecycle_timers(state)
+
     if state.status == :open and !!state.socket do
       :gun.close(state.socket)
     end
@@ -601,6 +641,7 @@ defmodule Supabase.Realtime.Connection do
   # transition to :closed and schedule a reconnect.
   defp connection_down(state) do
     if state.heartbeat_timer, do: Process.cancel_timer(state.heartbeat_timer)
+    state = cancel_all_lifecycle_timers(state)
 
     if socket = state.socket do
       if Process.alive?(socket), do: :gun.close(socket)
@@ -633,6 +674,94 @@ defmodule Supabase.Realtime.Connection do
     }
   end
 
+  # Lifecycle push timers
+
+  defp arm_join_timer(state, channel_ref, join_ref, timeout) do
+    state = cancel_join_timer(state, channel_ref)
+    timer = Process.send_after(self(), {:join_timeout, channel_ref, join_ref}, timeout)
+    put_timer(state, :join_timers, channel_ref, join_ref, timer)
+  end
+
+  defp arm_leave_timer(state, channel_ref, leave_ref, timeout) do
+    state = cancel_leave_timer(state, channel_ref)
+    timer = Process.send_after(self(), {:leave_timeout, channel_ref, leave_ref}, timeout)
+    put_timer(state, :leave_timers, channel_ref, leave_ref, timer)
+  end
+
+  defp put_timer(state, timer_field, channel_ref, ref, timer) do
+    Map.update!(state, timer_field, &Map.put(&1, channel_ref, %{ref: ref, timer: timer}))
+  end
+
+  defp cancel_lifecycle_timer_for_channel(state, channel_ref) do
+    state
+    |> cancel_join_timer(channel_ref)
+    |> cancel_leave_timer(channel_ref)
+  end
+
+  defp cancel_join_timer(state, channel_ref) do
+    cancel_timer(state, :join_timers, channel_ref)
+  end
+
+  defp cancel_leave_timer(state, channel_ref) do
+    cancel_timer(state, :leave_timers, channel_ref)
+  end
+
+  defp cancel_timer(state, timer_field, channel_ref) do
+    case Map.pop(Map.fetch!(state, timer_field), channel_ref) do
+      {nil, _timers} ->
+        state
+
+      {%{timer: timer}, timers} ->
+        if timer, do: Process.cancel_timer(timer)
+        Map.put(state, timer_field, timers)
+    end
+  end
+
+  defp cancel_lifecycle_timer_for_ref(state, ref) do
+    state
+    |> cancel_join_timer_for_ref(ref)
+    |> cancel_leave_timer_for_ref(ref)
+  end
+
+  defp cancel_join_timer_for_ref(state, ref) do
+    case Enum.find(state.join_timers, fn {_channel_ref, entry} -> entry.ref == ref end) do
+      {channel_ref, _entry} -> cancel_join_timer(state, channel_ref)
+      nil -> state
+    end
+  end
+
+  defp cancel_leave_timer_for_ref(state, ref) do
+    case Enum.find(state.leave_timers, fn {_channel_ref, entry} -> entry.ref == ref end) do
+      {channel_ref, _entry} -> cancel_leave_timer(state, channel_ref)
+      nil -> state
+    end
+  end
+
+  defp cancel_lifecycle_timers_for_topic(state, topic) do
+    case Store.find_by_topic(state.store, topic) do
+      {:ok, channel} -> cancel_lifecycle_timer_for_channel(state, channel.ref)
+      {:error, :not_found} -> state
+    end
+  end
+
+  defp cancel_all_lifecycle_timers(state) do
+    for {_channel_ref, %{timer: timer}} <- state.join_timers, timer != nil do
+      Process.cancel_timer(timer)
+    end
+
+    for {_channel_ref, %{timer: timer}} <- state.leave_timers, timer != nil do
+      Process.cancel_timer(timer)
+    end
+
+    %{state | join_timers: %{}, leave_timers: %{}}
+  end
+
+  defp notify_lifecycle_timeout(%{registry: registry}, kind, channel_ref, ref) when not is_nil(registry) do
+    GenServer.cast(registry, {:lifecycle_timeout, kind, channel_ref, ref})
+  end
+
+  defp notify_lifecycle_timeout(_state, _kind, _channel_ref, _ref), do: :ok
+
   # Buffer helpers
 
   defp enqueue_send_buffer(state, channel, payload) do
@@ -647,14 +776,23 @@ defmodule Supabase.Realtime.Connection do
     %{state | send_buffer: :queue.in({channel, payload}, buffer), send_buffer_size: size}
   end
 
-  defp flush_send_buffer(state) do
-    state.send_buffer
-    |> :queue.to_list()
-    |> Enum.each(fn {channel, payload} ->
-      send_message_to_topic(channel, payload, state)
-    end)
+  defp flush_send_buffer(state, topic, join_ref) do
+    case current_join_ref(state, topic) do
+      {:ok, ^join_ref} ->
+        {send, keep} =
+          state.send_buffer
+          |> :queue.to_list()
+          |> Enum.split_with(fn {channel, _payload} -> channel.topic == topic end)
 
-    %{state | send_buffer: :queue.new(), send_buffer_size: 0}
+        Enum.each(send, fn {channel, payload} ->
+          send_message_to_topic(channel, payload, state)
+        end)
+
+        %{state | send_buffer: :queue.from_list(keep), send_buffer_size: length(keep)}
+
+      _ ->
+        state
+    end
   end
 
   defp enqueue_push_buffer(state, topic, channel, payload) do
@@ -663,12 +801,12 @@ defmodule Supabase.Realtime.Connection do
     %{state | push_buffers: Map.put(state.push_buffers, topic, updated)}
   end
 
-  defp flush_push_buffer(state, topic) do
-    case Map.pop(state.push_buffers, topic) do
-      {nil, _} ->
+  defp flush_push_buffer(state, topic, join_ref) do
+    case {current_join_ref(state, topic), Map.pop(state.push_buffers, topic)} do
+      {{:ok, ^join_ref}, {nil, _}} ->
         state
 
-      {queue, rest} ->
+      {{:ok, ^join_ref}, {queue, rest}} ->
         queue
         |> :queue.to_list()
         |> Enum.each(fn {channel, payload} ->
@@ -676,18 +814,56 @@ defmodule Supabase.Realtime.Connection do
         end)
 
         %{state | push_buffers: rest}
+
+      _ ->
+        state
     end
   end
 
   defp maybe_push_buffer_or_send(channel, payload, state) do
     case Store.find_by_ref(state.store, channel.ref) do
-      {:ok, latest} when latest.state == :joining ->
-        enqueue_push_buffer(state, channel.topic, channel, payload)
+      {:ok, %Channel{state: :joined} = latest} ->
+        send_message_to_topic(latest, payload, state)
+        state
 
-      _ ->
-        send_message_to_topic(channel, payload, state)
+      {:ok, latest} ->
+        enqueue_push_buffer(state, latest.topic, latest, payload)
+
+      {:error, :not_found} ->
         state
     end
+  end
+
+  defp current_join_ref(state, topic) do
+    case Store.find_by_topic(state.store, topic) do
+      {:ok, %Channel{state: :joined, join_ref: join_ref}} when is_binary(join_ref) -> {:ok, join_ref}
+      _ -> :error
+    end
+  end
+
+  defp drop_buffered_ack(state, ack_ref) do
+    send_buffer =
+      state.send_buffer
+      |> :queue.to_list()
+      |> Enum.reject(fn {_channel, payload} -> payload[:ref] == ack_ref end)
+
+    push_buffers =
+      Enum.reduce(state.push_buffers, %{}, fn {topic, queue}, acc ->
+        keep = queue |> :queue.to_list() |> Enum.reject(fn {_channel, payload} -> payload[:ref] == ack_ref end)
+
+        if keep == [] do
+          acc
+        else
+          Map.put(acc, topic, :queue.from_list(keep))
+        end
+      end)
+
+    %{
+      state
+      | send_buffer: :queue.from_list(send_buffer),
+        send_buffer_size: length(send_buffer),
+        push_buffers: push_buffers
+    }
   end
 
   defp push_access_token(state, token) do
@@ -865,6 +1041,7 @@ defmodule Supabase.Realtime.Connection do
   defp handle_ws_message(%{"event" => "phx_reply", "payload" => %{"status" => "ok"}, "ref" => ack_ref}, state)
        when is_binary(ack_ref) and binary_part(ack_ref, 0, 4) == "ack:" do
     Logger.debug("[#{__MODULE__}]: Received acknowledgment reply: #{ack_ref}")
+    state = drop_buffered_ack(state, ack_ref)
 
     # Find the channel and notify the caller
     case Store.handle_ack_received(state.store, ack_ref) do
@@ -874,6 +1051,47 @@ defmodule Supabase.Realtime.Connection do
 
       :error ->
         Logger.warning("[#{__MODULE__}]: Received ack for unknown reference: #{ack_ref}")
+    end
+
+    {:noreply, state}
+  end
+
+  defp handle_ws_message(%{"event" => "phx_reply", "payload" => %{"status" => status}, "ref" => ack_ref}, state)
+       when is_binary(ack_ref) and binary_part(ack_ref, 0, 4) == "ack:" and status in ["error", "timeout"] do
+    Logger.warning("[#{__MODULE__}]: Acknowledgment failed for #{ack_ref}: #{status}")
+    state = drop_buffered_ack(state, ack_ref)
+
+    # The public wait_for_ack/2 contract has no separate nack result, so an
+    # explicit server error resolves like a timeout while still cleaning up the
+    # pending entry and its timer immediately.
+    case Store.handle_ack_received(state.store, ack_ref) do
+      {:ok, caller} -> send(caller, {:ack_timeout, ack_ref})
+      :error -> Logger.warning("[#{__MODULE__}]: Failed ack for unknown reference: #{ack_ref}")
+    end
+
+    {:noreply, state}
+  end
+
+  defp handle_ws_message(%{"event" => "phx_reply", "ref" => ref} = message, state) when is_binary(ref) do
+    state = cancel_lifecycle_timer_for_ref(state, ref)
+
+    if state.registry do
+      Channel.Registry.handle_message(state.registry, message)
+    else
+      Logger.error("[#{__MODULE__}]: No registry found")
+    end
+
+    {:noreply, state}
+  end
+
+  defp handle_ws_message(%{"event" => event, "topic" => topic} = message, state)
+       when event in ["phx_close", "phx_error"] do
+    state = cancel_lifecycle_timers_for_topic(state, topic)
+
+    if state.registry do
+      Channel.Registry.handle_message(state.registry, message)
+    else
+      Logger.error("[#{__MODULE__}]: No registry found")
     end
 
     {:noreply, state}

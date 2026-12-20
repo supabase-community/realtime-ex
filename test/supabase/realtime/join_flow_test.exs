@@ -522,7 +522,7 @@ defmodule Supabase.Realtime.JoinFlowTest do
       assert stored.pending_acks == %{}
     end
 
-    test "broadcast_with_ack while disconnected registers the ack and flushes with the same ref", ctx do
+    test "broadcast_with_ack while disconnected waits for a fresh successful join", ctx do
       test = self()
       stream_ref = make_ref()
 
@@ -554,12 +554,120 @@ defmodule Supabase.Realtime.JoinFlowTest do
       {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
       assert Map.has_key?(stored.pending_acks, ack_ref)
 
-      # drive to open: the send buffer is flushed with the ack ref preserved
+      # reaching :open does not flush: the frame still has no fresh join to
+      # carry it under
       send(conn, {:gun_up, test, :http})
       send(conn, {:gun_upgrade, test, stream_ref, ["websocket"], []})
 
+      refute_receive {:ws_frame, {:text, _}}, 100
+      assert :sys.get_state(conn).send_buffer_size == 1
+
+      :ok = Registry.subscribe(ctx.registry, channel, "broadcast", %{event: "x"})
+
+      assert_receive {:ws_frame, {:text, join_json}}, 1000
+      join = JSON.decode!(join_json)
+      send_join_ok(conn, stream_ref, channel, join["ref"])
+
       assert_receive {:ws_frame, {:text, flushed_json}}, 1000
-      assert JSON.decode!(flushed_json)["ref"] == ack_ref
+      flushed = JSON.decode!(flushed_json)
+      assert flushed["event"] == "broadcast"
+      assert flushed["ref"] == ack_ref
+      assert flushed["join_ref"] == join["ref"]
+
+      reply = %{
+        "topic" => channel.topic,
+        "event" => "phx_reply",
+        "ref" => ack_ref,
+        "payload" => %{"status" => "ok", "response" => %{}}
+      }
+
+      send(conn, {:gun_ws, test, stream_ref, {:text, JSON.encode!(reply)}})
+      assert {:ok, :acknowledged} = Realtime.wait_for_ack(ack_ref, timeout: 1000)
+    end
+
+    test "acked broadcast sent while joining buffers, flushes on join, and cancels its ack timer", ctx do
+      {conn, stream_ref} = start_connection(ctx)
+      {:ok, channel} = Registry.create_channel(ctx.registry, "room", broadcast: [ack: true], timeout: 10_000)
+      :ok = Registry.subscribe(ctx.registry, channel, "broadcast", %{event: "x"})
+
+      assert_receive {:ws_frame, {:text, join_json}}, 1000
+      join = JSON.decode!(join_json)
+
+      {:ok, ack_ref} = Realtime.broadcast_with_ack(conn, channel, "ev", %{"x" => 1})
+
+      conn_state = :sys.get_state(conn)
+      assert :queue.len(Map.fetch!(conn_state.push_buffers, channel.topic)) == 1
+      refute_receive {:ws_frame, {:text, _}}, 50
+
+      {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
+      %{timer: ack_timer} = Map.fetch!(stored.pending_acks, ack_ref)
+      assert is_integer(Process.read_timer(ack_timer))
+
+      send_join_ok(conn, stream_ref, channel, join["ref"])
+
+      assert_receive {:ws_frame, {:text, broadcast_json}}, 1000
+      broadcast = JSON.decode!(broadcast_json)
+      assert broadcast["event"] == "broadcast"
+      assert broadcast["ref"] == ack_ref
+      assert broadcast["join_ref"] == join["ref"]
+
+      send_ack_reply(conn, stream_ref, channel, ack_ref)
+      assert {:ok, :acknowledged} = Realtime.wait_for_ack(ack_ref, timeout: 1000)
+
+      {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
+      assert stored.pending_acks == %{}
+      assert Process.read_timer(ack_timer) == false
+    end
+
+    test "ack timeout removes a broadcast buffered while joining and its pending timer", ctx do
+      {conn, _stream_ref} = start_connection(ctx)
+      {:ok, channel} = Registry.create_channel(ctx.registry, "room", broadcast: [ack: true], timeout: 10_000)
+      :ok = Registry.subscribe(ctx.registry, channel, "broadcast", %{event: "x"})
+
+      assert_receive {:ws_frame, {:text, _join_json}}, 1000
+      {:ok, ack_ref} = Realtime.broadcast_with_ack(conn, channel, "ev", %{"x" => 1})
+
+      {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
+      %{timer: ack_timer} = Map.fetch!(stored.pending_acks, ack_ref)
+
+      send(conn, {:ack_timeout, ack_ref})
+      assert {:error, :timeout} = Realtime.wait_for_ack(ack_ref, timeout: 1000)
+
+      push_buffers = :sys.get_state(conn).push_buffers
+      assert push_buffers |> Map.get(channel.topic, :queue.new()) |> :queue.is_empty()
+
+      {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
+      assert stored.pending_acks == %{}
+      assert Process.read_timer(ack_timer) == false
+    end
+
+    test "ack error clears a buffered while joining broadcast, its pending ack, and timer", ctx do
+      {conn, stream_ref} = start_connection(ctx)
+      {:ok, channel} = Registry.create_channel(ctx.registry, "room", broadcast: [ack: true], timeout: 10_000)
+      :ok = Registry.subscribe(ctx.registry, channel, "broadcast", %{event: "x"})
+
+      assert_receive {:ws_frame, {:text, _join_json}}, 1000
+      {:ok, ack_ref} = Realtime.broadcast_with_ack(conn, channel, "ev", %{"x" => 1})
+
+      {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
+      %{timer: ack_timer} = Map.fetch!(stored.pending_acks, ack_ref)
+
+      reply = %{
+        "topic" => channel.topic,
+        "event" => "phx_reply",
+        "ref" => ack_ref,
+        "payload" => %{"status" => "error", "response" => %{"reason" => "denied"}}
+      }
+
+      send(conn, {:gun_ws, self(), stream_ref, {:text, JSON.encode!(reply)}})
+      assert {:error, :timeout} = Realtime.wait_for_ack(ack_ref, timeout: 1000)
+
+      push_buffers = :sys.get_state(conn).push_buffers
+      assert push_buffers |> Map.get(channel.topic, :queue.new()) |> :queue.is_empty()
+
+      {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
+      assert stored.pending_acks == %{}
+      assert Process.read_timer(ack_timer) == false
     end
   end
 
@@ -629,9 +737,125 @@ defmodule Supabase.Realtime.JoinFlowTest do
     end
   end
 
+  describe "lifecycle timeouts and send ordering (R1/R7)" do
+    test "a lost join response times out and the retry uses a fresh join ref", ctx do
+      {conn, stream_ref} = start_connection(ctx)
+      {:ok, channel} = Registry.create_channel(ctx.registry, "room")
+      :ok = Registry.subscribe(ctx.registry, channel, "broadcast", %{event: "x"})
+
+      assert_receive {:ws_frame, {:text, join1_json}}, 1000
+      join1 = JSON.decode!(join1_json)
+
+      send(conn, {:join_timeout, channel.ref, join1["ref"]})
+
+      stored = wait_for_state(ctx, channel, :timed_out)
+      assert stored.join_ref == join1["ref"]
+      refute Map.has_key?(:sys.get_state(conn).join_timers, channel.ref)
+
+      fire_rejoin(ctx, channel)
+
+      assert_receive {:ws_frame, {:text, join2_json}}, 1000
+      join2 = JSON.decode!(join2_json)
+      assert join2["event"] == "phx_join"
+      assert join2["ref"] != join1["ref"]
+      assert join2["ref"] == join2["join_ref"]
+
+      stored = wait_for_state(ctx, channel, :joining)
+      assert stored.join_ref == join2["ref"]
+
+      send_join_ok(conn, stream_ref, channel, join2["ref"])
+      wait_for_state(ctx, channel, :joined)
+    end
+
+    test "a lost leave response times out and allows a fresh rejoin", ctx do
+      {conn, stream_ref} = start_connection(ctx)
+      {:ok, channel} = Registry.create_channel(ctx.registry, "room")
+      :ok = Registry.subscribe(ctx.registry, channel, "broadcast", %{event: "x"})
+
+      assert_receive {:ws_frame, {:text, join1_json}}, 1000
+      join1 = JSON.decode!(join1_json)
+      send_join_ok(conn, stream_ref, channel, join1["ref"])
+      wait_for_state(ctx, channel, :joined)
+
+      :ok = Registry.unsubscribe(ctx.registry, channel)
+
+      assert_receive {:ws_frame, {:text, leave_json}}, 1000
+      leave = JSON.decode!(leave_json)
+      assert leave["event"] == "phx_leave"
+      assert leave["join_ref"] == join1["ref"]
+      wait_for_state(ctx, channel, :leaving)
+
+      send(conn, {:leave_timeout, channel.ref, leave["ref"]})
+
+      stored = wait_for_state(ctx, channel, :timed_out)
+      assert stored.leave_ref == leave["ref"]
+      refute Map.has_key?(:sys.get_state(conn).leave_timers, channel.ref)
+
+      fire_rejoin(ctx, channel)
+
+      assert_receive {:ws_frame, {:text, rejoin_json}}, 1000
+      rejoin = JSON.decode!(rejoin_json)
+      assert rejoin["event"] == "phx_join"
+      assert rejoin["ref"] != join1["ref"]
+      assert rejoin["ref"] != leave["ref"]
+      assert rejoin["ref"] == rejoin["join_ref"]
+
+      stored = wait_for_state(ctx, channel, :joining)
+      assert stored.join_ref == rejoin["ref"]
+
+      send_join_ok(conn, stream_ref, channel, rejoin["ref"])
+      wait_for_state(ctx, channel, :joined)
+    end
+
+    test "a stale join-ref success cannot flush buffered sends", ctx do
+      {conn, stream_ref} = start_connection(ctx)
+      {:ok, channel} = Registry.create_channel(ctx.registry, "room")
+      :ok = Registry.subscribe(ctx.registry, channel, "broadcast", %{event: "x"})
+
+      assert_receive {:ws_frame, {:text, join1_json}}, 1000
+      join1 = JSON.decode!(join1_json)
+
+      send(conn, {:join_timeout, channel.ref, join1["ref"]})
+      wait_for_state(ctx, channel, :timed_out)
+
+      :ok = Connection.send_message(conn, channel, Message.broadcast_message(channel, "ev", %{"n" => 1}))
+
+      conn_state = :sys.get_state(conn)
+      assert :queue.len(Map.fetch!(conn_state.push_buffers, channel.topic)) == 1
+
+      fire_rejoin(ctx, channel)
+
+      assert_receive {:ws_frame, {:text, join2_json}}, 1000
+      join2 = JSON.decode!(join2_json)
+      assert join2["ref"] != join1["ref"]
+      wait_for_state(ctx, channel, :joining)
+
+      # a stale success for the timed-out join cannot release the current buffer
+      send_join_ok(conn, stream_ref, channel, join1["ref"])
+      refute_receive {:ws_frame, {:text, _}}, 100
+
+      stored = wait_for_state(ctx, channel, :joining)
+      assert stored.join_ref == join2["ref"]
+
+      conn_state = :sys.get_state(conn)
+      assert :queue.len(Map.fetch!(conn_state.push_buffers, channel.topic)) == 1
+
+      # only the fresh join success flushes, under the current join ref
+      send_join_ok(conn, stream_ref, channel, join2["ref"])
+
+      assert_receive {:ws_frame, {:text, broadcast_json}}, 1000
+      broadcast = JSON.decode!(broadcast_json)
+      assert broadcast["event"] == "broadcast"
+      assert broadcast["join_ref"] == join2["ref"]
+
+      wait_for_state(ctx, channel, :joined)
+      refute Map.has_key?(:sys.get_state(conn).push_buffers, channel.topic)
+    end
+  end
+
   # Helpers
 
-  # The :open sweep re-joins channels in :joining/:joined/:errored, so a
+  # The :open sweep re-joins channels in :joining/:joined/:errored/:timed_out, so a
   # subscribe racing the :open notification would be joined twice (the
   # sweep's join supersedes the first frame's join_ref). Creating the
   # channel before the connection opens and waiting for the dispatched :open
@@ -710,6 +934,23 @@ defmodule Supabase.Realtime.JoinFlowTest do
       "event" => "phx_reply",
       "ref" => join_ref,
       "payload" => %{"status" => "error", "response" => %{"reason" => "unauthorized"}}
+    }
+
+    send(conn, {:gun_ws, self(), stream_ref, {:text, JSON.encode!(reply)}})
+  end
+
+  defp fire_rejoin(ctx, channel) do
+    %{token: token, timer: timer} = :sys.get_state(Process.whereis(ctx.registry)).rejoin_timers[channel.ref]
+    if timer, do: Process.cancel_timer(timer)
+    send(Process.whereis(ctx.registry), {:rejoin_timer, channel.ref, token})
+  end
+
+  defp send_ack_reply(conn, stream_ref, channel, ack_ref) do
+    reply = %{
+      "topic" => channel.topic,
+      "event" => "phx_reply",
+      "ref" => ack_ref,
+      "payload" => %{"status" => "ok", "response" => %{}}
     }
 
     send(conn, {:gun_ws, self(), stream_ref, {:text, JSON.encode!(reply)}})

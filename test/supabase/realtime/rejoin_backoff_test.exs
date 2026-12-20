@@ -69,6 +69,39 @@ defmodule Supabase.Realtime.RejoinBackoffTest do
       assert stored.state == :joining
     end
 
+    test "a timed-out join retries on its own from :timed_out with a fresh join_ref", ctx do
+      start_registry(ctx, fn _ -> 100 end)
+      {:ok, channel} = Registry.create_channel(ctx.registry, "public:users")
+      {conn, _stream_ref} = start_connection(ctx)
+      wait_connection_open()
+
+      :ok =
+        Registry.subscribe(ctx.registry, channel, "postgres_changes", %{
+          event: :insert,
+          schema: "public",
+          table: "users"
+        })
+
+      assert_receive {:ws_frame, {:text, join1_json}}, 1000
+      join1 = JSON.decode!(join1_json)
+      assert join1["event"] == "phx_join"
+
+      send(conn, {:join_timeout, channel.ref, join1["ref"]})
+
+      stored = wait_for_state(ctx, channel, :timed_out)
+      assert stored.join_ref == join1["ref"]
+
+      assert_receive {:ws_frame, {:text, join2_json}}, 1000
+      join2 = JSON.decode!(join2_json)
+      assert join2["event"] == "phx_join"
+      assert join2["ref"] != join1["ref"]
+      assert join2["ref"] == join2["join_ref"]
+
+      {:ok, stored} = Store.find_by_ref(ctx.store, channel.ref)
+      assert stored.state == :joining
+      assert stored.join_ref == join2["ref"]
+    end
+
     test "backoff advances per fire, not per arm", ctx do
       test = self()
 

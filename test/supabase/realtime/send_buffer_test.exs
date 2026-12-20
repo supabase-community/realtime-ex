@@ -96,7 +96,7 @@ defmodule Supabase.Realtime.SendBufferTest do
       assert payload.payload.idx == 6
     end
 
-    test "flushes buffer on websocket upgrade", ctx do
+    test "does not flush buffer on websocket upgrade", ctx do
       stub(:gun, :open, fn _, _, _ -> {:ok, self()} end)
       stub(:gun, :ws_upgrade, fn _, _, _ -> make_ref() end)
       stub(:gun, :ws_send, fn _, _, _ -> :ok end)
@@ -129,9 +129,155 @@ defmodule Supabase.Realtime.SendBufferTest do
       Process.sleep(100)
 
       state = :sys.get_state(pid)
+      assert state.status == :open
+      assert state.send_buffer_size == 3
+      assert :queue.len(state.send_buffer) == 3
+    end
+
+    test "flushes only the matching topic after a successful join for its current join ref", ctx do
+      stub(:gun, :open, fn _, _, _ -> {:ok, self()} end)
+      stub(:gun, :ws_upgrade, fn _, _, _ -> make_ref() end)
+      stub(:gun, :ws_send, fn _, _, _ -> :ok end)
+
+      opts = [
+        name: ctx.conn_name,
+        registry: ctx.registry,
+        store: ctx.store,
+        client: @mock_client
+      ]
+
+      {:ok, pid} = Connection.start_link(opts)
+      Process.sleep(50)
+
+      stream_ref = make_ref()
+      socket = self()
+
+      :sys.replace_state(pid, fn state ->
+        buffer =
+          :queue.from_list([
+            {ctx.channel, %{event: "broadcast", payload: %{idx: 1}}},
+            {ctx.channel, %{event: "broadcast", payload: %{idx: 2}}}
+          ])
+
+        %{state | status: :open, socket: socket, stream_ref: stream_ref, send_buffer: buffer, send_buffer_size: 2}
+      end)
+
+      {:ok, channel} = Store.update_join_ref(ctx.store, ctx.channel, "join-1")
+      {:ok, _joined} = Store.update_state(ctx.store, channel, :joined)
+
+      GenServer.cast(pid, {:channel_joined, ctx.channel.topic, "join-1"})
+      Process.sleep(100)
+
+      state = :sys.get_state(pid)
       assert state.send_buffer_size == 0
       assert :queue.is_empty(state.send_buffer)
-      assert state.status == :open
+    end
+
+    test "a stale join ref does not release buffered sends", ctx do
+      stub(:gun, :open, fn _, _, _ -> {:ok, self()} end)
+      stub(:gun, :ws_upgrade, fn _, _, _ -> make_ref() end)
+      stub(:gun, :ws_send, fn _, _, _ -> :ok end)
+
+      opts = [
+        name: ctx.conn_name,
+        registry: ctx.registry,
+        store: ctx.store,
+        client: @mock_client
+      ]
+
+      {:ok, pid} = Connection.start_link(opts)
+      Process.sleep(50)
+
+      stream_ref = make_ref()
+      socket = self()
+
+      :sys.replace_state(pid, fn state ->
+        buffer = :queue.from_list([{ctx.channel, %{event: "broadcast", payload: %{idx: 1}}}])
+        %{state | status: :open, socket: socket, stream_ref: stream_ref, send_buffer: buffer, send_buffer_size: 1}
+      end)
+
+      {:ok, channel} = Store.update_join_ref(ctx.store, ctx.channel, "join-current")
+      {:ok, _joined} = Store.update_state(ctx.store, channel, :joined)
+
+      GenServer.cast(pid, {:channel_joined, ctx.channel.topic, "join-stale"})
+      Process.sleep(100)
+
+      state = :sys.get_state(pid)
+      assert state.send_buffer_size == 1
+      assert :queue.len(state.send_buffer) == 1
+    end
+
+    test "a matching join ref does not flush before the channel is joined", ctx do
+      stub(:gun, :open, fn _, _, _ -> {:ok, self()} end)
+      stub(:gun, :ws_upgrade, fn _, _, _ -> make_ref() end)
+      stub(:gun, :ws_send, fn _, _, _ -> :ok end)
+
+      opts = [
+        name: ctx.conn_name,
+        registry: ctx.registry,
+        store: ctx.store,
+        client: @mock_client
+      ]
+
+      {:ok, pid} = Connection.start_link(opts)
+      Process.sleep(50)
+
+      stream_ref = make_ref()
+      socket = self()
+
+      :sys.replace_state(pid, fn state ->
+        buffer = :queue.from_list([{ctx.channel, %{event: "broadcast", payload: %{idx: 1}}}])
+        %{state | status: :open, socket: socket, stream_ref: stream_ref, send_buffer: buffer, send_buffer_size: 1}
+      end)
+
+      {:ok, channel} = Store.update_join_ref(ctx.store, ctx.channel, "join-1")
+      {:ok, _joining} = Store.update_state(ctx.store, channel, :joining)
+
+      GenServer.cast(pid, {:channel_joined, ctx.channel.topic, "join-1"})
+      Process.sleep(100)
+
+      state = :sys.get_state(pid)
+      assert state.send_buffer_size == 1
+    end
+
+    test "flushing one topic preserves other topics' buffered sends", ctx do
+      stub(:gun, :open, fn _, _, _ -> {:ok, self()} end)
+      stub(:gun, :ws_upgrade, fn _, _, _ -> make_ref() end)
+      stub(:gun, :ws_send, fn _, _, _ -> :ok end)
+
+      opts = [
+        name: ctx.conn_name,
+        registry: ctx.registry,
+        store: ctx.store,
+        client: @mock_client
+      ]
+
+      {:ok, pid} = Connection.start_link(opts)
+      Process.sleep(50)
+
+      {:ok, other_channel} = Registry.create_channel(ctx.registry, "other_topic")
+      stream_ref = make_ref()
+      socket = self()
+
+      :sys.replace_state(pid, fn state ->
+        buffer =
+          :queue.from_list([
+            {ctx.channel, %{event: "broadcast", payload: %{topic: :first}}},
+            {other_channel, %{event: "broadcast", payload: %{topic: :other}}}
+          ])
+
+        %{state | status: :open, socket: socket, stream_ref: stream_ref, send_buffer: buffer, send_buffer_size: 2}
+      end)
+
+      {:ok, channel} = Store.update_join_ref(ctx.store, ctx.channel, "join-1")
+      {:ok, _joined} = Store.update_state(ctx.store, channel, :joined)
+
+      GenServer.cast(pid, {:channel_joined, ctx.channel.topic, "join-1"})
+      Process.sleep(100)
+
+      state = :sys.get_state(pid)
+      assert state.send_buffer_size == 1
+      assert [{^other_channel, %{payload: %{topic: :other}}}] = :queue.to_list(state.send_buffer)
     end
   end
 end
