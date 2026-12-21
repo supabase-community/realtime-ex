@@ -37,13 +37,13 @@ defmodule Supabase.Realtime.MixProject do
   defp deps do
     [
       supabase_dep(),
-      {:gun, "~> 2.1"},
+      {:gun, "~> 2.2"},
       {:telemetry, "~> 1.2"},
-      {:mimic, "~> 1.1", only: :test},
-      {:styler, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:ex_doc, ">= 0.0.0", only: [:dev, :test], runtime: false},
+      {:mimic, "~> 2.5", only: :test},
+      {:styler, "~> 1.12", only: [:dev, :test], runtime: false},
+      {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-      {:dialyxir, "~> 1.3", only: [:dev, :test], runtime: false}
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
   end
 
