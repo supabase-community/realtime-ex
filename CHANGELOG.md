@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.6.1](https://github.com/supabase-community/realtime-ex/compare/v0.6.0...v0.6.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* harden realtime channel lifecycle ([e8926fa](https://github.com/supabase-community/realtime-ex/commit/e8926fa5945a742fcbba68439b6bd4e171173790))
+* **realtime:** correct channel removal and token refresh ([#49](https://github.com/supabase-community/realtime-ex/issues/49)) ([8ac71d0](https://github.com/supabase-community/realtime-ex/commit/8ac71d0b03b6f7134820949647ee135eaffbab50))
+
+
+### Miscellaneous Chores
+
+* **nix:** migrate dev shell to beam-overlay ([973f089](https://github.com/supabase-community/realtime-ex/commit/973f089c39493e9b487f1826c0d60123df0d860b))
+* update contact email ([cf0903a](https://github.com/supabase-community/realtime-ex/commit/cf0903a6b7725d33fda5dac6573e3ab3a1f8482a))
+* update realtime dependencies ([f3fdbb6](https://github.com/supabase-community/realtime-ex/commit/f3fdbb65359ab5153e2cf3fed3faee22614823e4))
+
 ## [0.6.0](https://github.com/supabase-community/realtime-ex/compare/v0.5.0...v0.6.0) (2026-10-16)
 
 
